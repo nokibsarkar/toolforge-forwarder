@@ -1,42 +1,74 @@
 <?php
+// Toolforge forwarder: relays MediaWiki Action API calls to Wikimedia for
+// callers whose own IP addresses Wikimedia blocks (for example cloud hosts).
+//
+//   /<site>/api.php?...   site = commons, meta, or a Wikipedia language code
+//   /api.php?...          same as /commons/api.php (older callers)
+//
+// Every call must carry the shared secret in the X-Nokib-Auth header (the
+// FORWARDER_KEY environment variable of this tool). The secret and the
+// caller's address headers are removed before the call goes upstream; the
+// Authorization header (OAuth bearer token) is passed through unchanged.
 
 declare(strict_types=1);
 
-const UPSTREAM_API = 'https://commons.wikimedia.org/w/api.php';
-
+require __DIR__ . '/lib.php';
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+$path = is_string($path) ? $path : '/';
 $queryString = $_SERVER['QUERY_STRING'] ?? '';
 
-$upstreamUrl = UPSTREAM_API;
-if ($queryString !== '') {
-    $upstreamUrl .= '?' . $queryString;
+$site = routeSite($path);
+if ($site === null) {
+    fail(404, 'Not found. Use /<site>/api.php with site commons, meta or a Wikipedia language code.');
 }
 
+// Check the secret first: nothing below runs for an unauthorised caller.
+$expectedKey = (string) (getenv('FORWARDER_KEY') ?: '');
+$status = authStatus($expectedKey, $_SERVER['HTTP_X_NOKIB_AUTH'] ?? null);
+if ($status === 503) {
+    fail(503, 'The forwarder has no FORWARDER_KEY set.');
+}
+if ($status !== 200) {
+    fail(401, 'Missing or wrong ' . AUTH_HEADER . '.');
+}
+
+if (!in_array($method, ['GET', 'HEAD', 'POST'], true)) {
+    header('Allow: GET, HEAD, POST');
+    fail(405, 'Method not allowed.');
+}
+
+if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_BODY_BYTES) {
+    fail(413, 'Request body too large.');
+}
 $requestBody = file_get_contents('php://input');
 if ($requestBody === false) {
     $requestBody = '';
 }
-
-$curl = curl_init($upstreamUrl);
-
-if ($curl === false) {
-    http_response_code(500);
-    header('Content-Type: text/plain; charset=utf-8');
-    echo 'Failed to initialize cURL';
-    exit;
+if (strlen($requestBody) > MAX_BODY_BYTES) {
+    fail(413, 'Request body too large.');
 }
 
-$requestHeaders = buildForwardHeaders();
+$host = upstreamHost($site);
+$upstreamUrl = 'https://' . $host . '/w/api.php';
+if ($queryString !== '') {
+    $upstreamUrl .= '?' . $queryString;
+}
+
+$curl = curl_init($upstreamUrl);
+if ($curl === false) {
+    fail(500, 'Failed to initialize cURL');
+}
 
 curl_setopt_array($curl, [
     CURLOPT_CUSTOMREQUEST => $method,
-    CURLOPT_HTTPHEADER => $requestHeaders,
+    CURLOPT_HTTPHEADER => buildForwardHeaders($host),
 
     // Keep upstream redirects transparent.
     CURLOPT_FOLLOWLOCATION => false,
 
-    // Stream response body directly.
+    // Stream the response body directly.
     CURLOPT_RETURNTRANSFER => false,
 
     // Verify Wikimedia HTTPS normally.
@@ -65,13 +97,11 @@ curl_setopt_array($curl, [
         }
 
         $name = trim($parts[0]);
-        $value = trim($parts[1]);
-
         if (shouldDropResponseHeader($name)) {
             return $length;
         }
 
-        header($name . ': ' . $value, false);
+        header($name . ': ' . trim($parts[1]), false);
 
         return $length;
     },
@@ -88,20 +118,25 @@ if ($method === 'HEAD') {
     curl_setopt($curl, CURLOPT_POSTFIELDS, $requestBody);
 }
 
-$ok = curl_exec($curl);
-
-if ($ok === false) {
-    if (!headers_sent()) {
-        http_response_code(502);
-        header('Content-Type: text/plain; charset=utf-8');
-    }
-
+if (curl_exec($curl) === false && !headers_sent()) {
+    http_response_code(502);
+    header('Content-Type: text/plain; charset=utf-8');
     echo 'Upstream request failed: ' . curl_error($curl);
 }
 
 curl_close($curl);
 
-function buildForwardHeaders(): array
+/** Answer with a short plain-text error and stop. */
+function fail(int $code, string $message): never
+{
+    http_response_code($code);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo $message;
+    exit;
+}
+
+/** The headers sent upstream: the caller's, minus the dropped ones, for $host. */
+function buildForwardHeaders(string $host): array
 {
     $forwardHeaders = [];
 
@@ -110,12 +145,12 @@ function buildForwardHeaders(): array
             continue;
         }
 
-        // Force the correct upstream host.
+        // The upstream host is forced below.
         if (strcasecmp($name, 'Host') === 0) {
             continue;
         }
 
-        // Let cURL calculate this after CURLOPT_POSTFIELDS.
+        // cURL calculates this after CURLOPT_POSTFIELDS.
         if (strcasecmp($name, 'Content-Length') === 0) {
             continue;
         }
@@ -123,11 +158,12 @@ function buildForwardHeaders(): array
         $forwardHeaders[] = $name . ': ' . $value;
     }
 
-    $forwardHeaders[] = 'Host: commons.wikimedia.org';
+    $forwardHeaders[] = 'Host: ' . $host;
 
     return $forwardHeaders;
 }
 
+/** The request headers as name => value, from whichever source PHP offers. */
 function getRequestHeadersCompat(): array
 {
     $headers = [];
@@ -150,9 +186,7 @@ function getRequestHeadersCompat(): array
         }
 
         if (str_starts_with($key, 'HTTP_')) {
-            $name = substr($key, 5);
-            $name = str_replace('_', '-', strtolower($name));
-            $name = canonicalHeaderName($name);
+            $name = canonicalHeaderName(str_replace('_', '-', substr($key, 5)));
 
             if (!isset($headers[$name])) {
                 $headers[$name] = $value;
@@ -176,68 +210,4 @@ function getRequestHeadersCompat(): array
     }
 
     return $headers;
-}
-// Header names are case-insensitive; normalise so the same header is never added twice
-// (a duplicated Authorization header makes Wikimedia reject the JWT).
-function canonicalHeaderName(string $name): string
-{
-    return implode('-', array_map('ucfirst', explode('-', strtolower($name))));
-}
-function requestMayHaveBody(string $method): bool
-{
-    return !in_array($method, ['GET', 'HEAD'], true);
-}
-
-function shouldDropRequestHeader(string $name): bool
-{
-    $name = strtolower($name);
-
-    return in_array($name, [
-        // Your forwarder-only auth header. Never send this to Commons.
-        'x-nokib-auth',
-
-        // Hop-by-hop headers.
-        'connection',
-        'keep-alive',
-        'proxy-authenticate',
-        'proxy-authorization',
-        'te',
-        'trailer',
-        'transfer-encoding',
-        'upgrade',
-
-        // Common IP/proxy-chain revealing headers.
-        'x-forwarded-for',
-        'x-real-ip',
-        'forwarded',
-        'x-client-ip',
-        'client-ip',
-        'true-client-ip',
-        'cf-connecting-ip',
-        'fastly-client-ip',
-        'x-cluster-client-ip',
-        'x-original-forwarded-for',
-        'x-forwarded',
-        'x-forwarded-host',
-        'x-forwarded-proto',
-        'x-forwarded-server',
-        'via',
-    ], true);
-}
-
-function shouldDropResponseHeader(string $name): bool
-{
-    $name = strtolower($name);
-
-    return in_array($name, [
-        // Hop-by-hop response headers.
-        'connection',
-        'keep-alive',
-        'proxy-authenticate',
-        'proxy-authorization',
-        'te',
-        'trailer',
-        'transfer-encoding',
-        'upgrade',
-    ], true);
 }
