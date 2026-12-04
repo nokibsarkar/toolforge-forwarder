@@ -35,17 +35,7 @@ check('commons host', upstreamHost('commons') === 'commons.wikimedia.org');
 check('meta host', upstreamHost('meta') === 'meta.wikimedia.org');
 check('lang host', upstreamHost('bn') === 'bn.wikipedia.org');
 
-// Shared secret: right key passes; wrong, missing or empty-prefix keys do not;
-// a forwarder with no key set refuses everyone.
-check('auth ok', authStatus('s3cret', 's3cret') === 200);
-check('auth wrong', authStatus('s3cret', 's3cre') === 401);
-check('auth longer', authStatus('s3cret', 's3cret!') === 401);
-check('auth missing', authStatus('s3cret', null) === 401);
-check('auth empty given', authStatus('s3cret', '') === 401);
-check('no key configured', authStatus('', 'anything') === 503);
-check('no key configured, none given', authStatus('', null) === 503);
-
-// Headers: the secret and caller-identifying headers never go upstream.
+// Headers: caller-identifying headers never go upstream.
 foreach (['X-Nokib-Auth', 'x-nokib-auth', 'X-Forwarded-For', 'Via', 'CF-Connecting-IP', 'Connection'] as $h) {
     check("drop request header $h", shouldDropRequestHeader($h));
 }

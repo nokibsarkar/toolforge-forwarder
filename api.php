@@ -5,10 +5,10 @@
 //   /<site>/api.php?...   site = commons, meta, or a Wikipedia language code
 //   /api.php?...          same as /commons/api.php (older callers)
 //
-// Every call must carry the shared secret in the X-Nokib-Auth header (the
-// FORWARDER_KEY environment variable of this tool). The secret and the
-// caller's address headers are removed before the call goes upstream; the
-// Authorization header (OAuth bearer token) is passed through unchanged.
+// No secret is needed. The caller's address headers are removed before the
+// call goes upstream; the Authorization header (OAuth bearer token) is passed
+// through unchanged. Only the sites above, the methods GET, HEAD and POST and
+// bodies up to MAX_BODY_BYTES are relayed.
 
 declare(strict_types=1);
 
@@ -22,16 +22,6 @@ $queryString = $_SERVER['QUERY_STRING'] ?? '';
 $site = routeSite($path);
 if ($site === null) {
     fail(404, 'Not found. Use /<site>/api.php with site commons, meta or a Wikipedia language code.');
-}
-
-// Check the secret first: nothing below runs for an unauthorised caller.
-$expectedKey = (string) (getenv('FORWARDER_KEY') ?: '');
-$status = authStatus($expectedKey, $_SERVER['HTTP_X_NOKIB_AUTH'] ?? null);
-if ($status === 503) {
-    fail(503, 'The forwarder has no FORWARDER_KEY set.');
-}
-if ($status !== 200) {
-    fail(401, 'Missing or wrong ' . AUTH_HEADER . '.');
 }
 
 if (!in_array($method, ['GET', 'HEAD', 'POST'], true)) {

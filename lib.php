@@ -13,9 +13,6 @@ const SITE_PATTERN = '/^(?:meta|commons|[a-z]{2,3}(?:-[a-z0-9]{1,8})*)\z/';
 // Largest request body relayed (bytes). Edits are small; this stops abuse.
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
-// The header callers send with the shared secret (never relayed upstream).
-const AUTH_HEADER = 'X-Nokib-Auth';
-
 /**
  * The wiki a request path asks for, or null when the path is not served.
  *   /<site>/api.php  -> <site>   (the form callers should use)
@@ -42,27 +39,11 @@ function upstreamHost(string $site): string
     };
 }
 
-/**
- * HTTP status for the shared-secret check: 200 when the caller may pass, 401
- * for a missing or wrong key, 503 when the forwarder itself has no key set
- * (it then refuses everyone rather than act as an open proxy).
- */
-function authStatus(string $expectedKey, ?string $givenKey): int
-{
-    if ($expectedKey === '') {
-        return 503;
-    }
-    if ($givenKey === null || !hash_equals($expectedKey, $givenKey)) {
-        return 401;
-    }
-    return 200;
-}
-
 /** Request headers that must not reach Wikimedia. */
 function shouldDropRequestHeader(string $name): bool
 {
     return in_array(strtolower($name), [
-        // The forwarder's own auth header. Never send this to Wikimedia.
+        // Left over from callers that once sent a shared secret; never relay it.
         'x-nokib-auth',
 
         // Hop-by-hop headers.
